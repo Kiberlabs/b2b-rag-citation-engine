@@ -15,9 +15,23 @@ from typing import TypeVar
 from rag_engine.models import DocumentChunk, DocumentInput
 
 _T = TypeVar("_T")
-_SQLITE_IN_BATCH_SIZE = 500
+_SQLITE_IN_BATCH_SIZE = 900
 _REGISTRY_LOCK = threading.Lock()
 _PATH_LOCKS: dict[Path, threading.RLock] = {}
+
+_VERIFY_FULL_SQL = "SELECT COUNT(*) FROM chunks WHERE chunk_id IN (" + ",".join(["?"] * _SQLITE_IN_BATCH_SIZE) + ")"
+_SEARCH_BM25_SQL = """
+SELECT c.chunk_id, c.doc_id, c.title, c.section_ref, c.text, c.chunk_hash, t.raw_bm25
+FROM (
+    SELECT chunk_id, bm25(chunks_fts, 1.0, 2.0, 1.0) AS raw_bm25
+    FROM chunks_fts
+    WHERE chunks_fts MATCH ?
+    ORDER BY raw_bm25 ASC
+    LIMIT ?
+) t
+JOIN chunks c ON c.chunk_id = t.chunk_id
+ORDER BY t.raw_bm25 ASC
+"""
 
 
 def _close_conn_box(box: list[sqlite3.Connection | None]) -> None:
@@ -105,7 +119,6 @@ class CitationStore:
             isolation_level=None,
         )
         try:
-            conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout=5000;")
             conn.execute("PRAGMA foreign_keys=ON;")
         except BaseException:
@@ -159,26 +172,23 @@ class CitationStore:
         Returns the exact number of chunks committed for doc.doc_id.
         """
         now_iso = datetime.now(timezone.utc).isoformat()
+        n_chunks = len(chunks)
         with self._lock:
             def _write() -> int:
                 conn = self._ensure_conn()
                 conn.execute("BEGIN IMMEDIATE;")
                 try:
-                    old_ids = [
-                        r["chunk_id"]
-                        for r in conn.execute(
-                            "SELECT chunk_id FROM chunks WHERE doc_id = ?", (doc.doc_id,)
-                        ).fetchall()
-                    ]
-                    if old_ids:
-                        for start in range(0, len(old_ids), _SQLITE_IN_BATCH_SIZE):
-                            batch = old_ids[start : start + _SQLITE_IN_BATCH_SIZE]
-                            placeholders = ",".join("?" for _ in batch)
-                            conn.execute(
-                                f"DELETE FROM chunks_fts WHERE chunk_id IN ({placeholders})",
-                                batch,
-                            )
-                    conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc.doc_id,))
+                    if (
+                        conn.execute(
+                            "SELECT 1 FROM chunks WHERE doc_id = ? LIMIT 1", (doc.doc_id,)
+                        ).fetchone()
+                        is not None
+                    ):
+                        conn.execute(
+                            "DELETE FROM chunks_fts WHERE chunk_id IN (SELECT chunk_id FROM chunks WHERE doc_id = ?)",
+                            (doc.doc_id,),
+                        )
+                        conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc.doc_id,))
 
                     conn.execute(
                         """
@@ -191,30 +201,33 @@ class CitationStore:
                             chunk_count = excluded.chunk_count,
                             updated_at = excluded.updated_at
                         """,
-                        (doc.doc_id, doc.title, doc.category, doc.language, len(chunks), now_iso),
+                        (doc.doc_id, doc.title, doc.category, doc.language, n_chunks, now_iso),
                     )
 
-                    for ch in chunks:
-                        conn.execute(
+                    if n_chunks:
+                        conn.executemany(
                             """
                             INSERT INTO chunks (
                                 chunk_id, doc_id, title, section_ref, language, text, char_count, chunk_hash
                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
-                                ch.chunk_id,
-                                ch.doc_id,
-                                ch.title,
-                                ch.section_ref,
-                                ch.language,
-                                ch.text,
-                                ch.char_count,
-                                ch.chunk_hash,
+                                (
+                                    ch.chunk_id,
+                                    ch.doc_id,
+                                    ch.title,
+                                    ch.section_ref,
+                                    ch.language,
+                                    ch.text,
+                                    ch.char_count,
+                                    ch.chunk_hash,
+                                )
+                                for ch in chunks
                             ),
                         )
-                        conn.execute(
+                        conn.executemany(
                             "INSERT INTO chunks_fts (chunk_id, title, section_ref, text) VALUES (?, ?, ?, ?)",
-                            (ch.chunk_id, ch.title, ch.section_ref, ch.text),
+                            ((ch.chunk_id, ch.title, ch.section_ref, ch.text) for ch in chunks),
                         )
                 except BaseException:
                     if conn.in_transaction:
@@ -223,7 +236,7 @@ class CitationStore:
                 else:
                     if conn.in_transaction:
                         conn.execute("COMMIT;")
-                return len(chunks)
+                return n_chunks
 
             return _retry_locked(_write)
 
@@ -235,44 +248,47 @@ class CitationStore:
         with self._lock:
             rows = _retry_locked(
                 lambda: self._ensure_conn().execute(
-                    """
-                    SELECT
-                        c.chunk_id,
-                        c.doc_id,
-                        c.title,
-                        c.section_ref,
-                        c.text,
-                        c.chunk_hash,
-                        bm25(chunks_fts, 1.0, 2.0, 1.0) AS raw_bm25
-                    FROM chunks_fts
-                    JOIN chunks c ON c.chunk_id = chunks_fts.chunk_id
-                    WHERE chunks_fts MATCH ?
-                    ORDER BY raw_bm25 ASC
-                    LIMIT ?
-                    """,
+                    _SEARCH_BM25_SQL,
                     (fts_match_expr, safe_top_k),
                 ).fetchall()
             )
-        return [dict(r) for r in rows]
+        return [
+            {
+                "chunk_id": cid,
+                "doc_id": did,
+                "title": title,
+                "section_ref": sref,
+                "text": text,
+                "chunk_hash": chash,
+                "raw_bm25": bm25,
+            }
+            for cid, did, title, sref, text, chash, bm25 in rows
+        ]
 
     def verify_citation_ids(self, chunk_ids: list[str]) -> bool:
         """Verify that every cited chunk_id exists in the persisted chunks table (anti-hallucination check)."""
         if not chunk_ids:
             return False
         unique_ids = list(dict.fromkeys(chunk_ids))
-        total = 0
-        with self._lock:
-            for start in range(0, len(unique_ids), _SQLITE_IN_BATCH_SIZE):
-                batch = unique_ids[start : start + _SQLITE_IN_BATCH_SIZE]
-                placeholders = ",".join("?" for _ in batch)
-                row = _retry_locked(
-                    lambda b=batch, ph=placeholders: self._ensure_conn().execute(
-                        f"SELECT COUNT(*) AS cnt FROM chunks WHERE chunk_id IN ({ph})",
-                        b,
-                    ).fetchone()
+        n = len(unique_ids)
+
+        def _verify() -> bool:
+            conn = self._ensure_conn()
+            for start in range(0, n, _SQLITE_IN_BATCH_SIZE):
+                batch = unique_ids if n <= _SQLITE_IN_BATCH_SIZE else unique_ids[start : start + _SQLITE_IN_BATCH_SIZE]
+                batch_len = len(batch)
+                sql = (
+                    _VERIFY_FULL_SQL
+                    if batch_len == _SQLITE_IN_BATCH_SIZE
+                    else f"SELECT COUNT(*) FROM chunks WHERE chunk_id IN ({','.join(['?'] * batch_len)})"
                 )
-                total += int(row["cnt"])
-        return total == len(unique_ids)
+                row = conn.execute(sql, batch).fetchone()
+                if row is None or int(row[0]) != batch_len:
+                    return False
+            return True
+
+        with self._lock:
+            return _retry_locked(_verify)
 
     def count_chunks(self) -> int:
         """Return total indexed chunks currently stored in SQLite."""

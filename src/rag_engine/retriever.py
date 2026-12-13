@@ -21,14 +21,18 @@ _STOPWORDS = frozenset(
 )
 
 
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_ZERO_WIDTH_TABLE = dict.fromkeys((*range(0x200B, 0x2010), *range(0x202A, 0x202F), 0x2060, 0xFEFF))
+_QUERY_STRIP_TABLE = {**_ZERO_WIDTH_TABLE, 0: None}
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
 def _strip_accents(text: str) -> str:
     """Fold Unicode accents (e.g. 'artículo' -> 'articulo') for bilingual EN/ES lexical overlap."""
-    cleaned = _ZERO_WIDTH_RE.sub("", text)
-    nfkd = unicodedata.normalize("NFKD", cleaned)
-    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    if text.isascii():
+        return text
+    nfkd = unicodedata.normalize("NFKD", text.translate(_ZERO_WIDTH_TABLE))
+    combining = unicodedata.combining
+    return "".join([ch for ch in nfkd if not combining(ch)])
 
 
 def extract_query_tokens(query: str) -> list[str]:
@@ -36,16 +40,19 @@ def extract_query_tokens(query: str) -> list[str]:
 
     Prevents FTS5 syntax injection crashes caused by quotes, asterisks, or boolean keywords.
     """
-    folded = _strip_accents(query.replace("\x00", "")).lower()
-    raw_tokens = re.findall(r"[a-z0-9]+", folded)
-    filtered = [tok for tok in raw_tokens if len(tok) >= 2 and tok not in _STOPWORDS]
-    # Deduplicate while preserving order, bounded to avoid oversized FTS5 expressions
+    if query.isascii():
+        folded = (query.replace("\x00", "") if "\x00" in query else query).lower()
+    else:
+        nfkd = unicodedata.normalize("NFKD", query.translate(_QUERY_STRIP_TABLE))
+        combining = unicodedata.combining
+        folded = "".join([ch for ch in nfkd if not combining(ch)]).lower()
+    filtered = [tok for tok in _TOKEN_RE.findall(folded) if len(tok) >= 2 and tok not in _STOPWORDS]
     return list(dict.fromkeys(filtered))[:32]
 
 
 def build_safe_fts_query(tokens: list[str]) -> str:
     """Quote every sanitized token and join with OR so FTS5 never interprets user text as operators."""
-    return " OR ".join(f'"{tok}"' for tok in tokens)
+    return " OR ".join([f'"{tok}"' for tok in tokens])
 
 
 def compute_token_overlap(query_tokens: list[str], candidate_text: str) -> float:
@@ -53,8 +60,11 @@ def compute_token_overlap(query_tokens: list[str], candidate_text: str) -> float
     if not query_tokens:
         return 0.0
     folded_text = _strip_accents(candidate_text).lower()
-    cand_tokens = set(re.findall(r"[a-z0-9]+", folded_text))
-    hits = sum(1 for tok in query_tokens if tok in cand_tokens)
+    cand_tokens = set(_TOKEN_RE.findall(folded_text))
+    hits = 0
+    for tok in query_tokens:
+        if tok in cand_tokens:
+            hits += 1
     return round(hits / len(query_tokens), 4)
 
 
@@ -86,12 +96,26 @@ def build_grounded_response(
     candidate_k = max(safe_top_k * 5, 25)
     rows = store.search_fts_bm25(fts_expr, top_k=candidate_k)
 
-    hits: list[CitationHit] = []
+    scored: list[tuple[float, float, dict[str, object]]] = []
     for row in rows:
         searchable = f"{row['title']} {row['section_ref']} {row['text']}"
         overlap = compute_token_overlap(tokens, searchable)
         if overlap < min_token_overlap:
             continue
+        scored.append((overlap, round(abs(float(row["raw_bm25"])), 4), row))
+
+    if not scored:
+        return GroundedAnswer(
+            query=query,
+            status="INSUFFICIENT_EVIDENCE",
+            answer_summary="No verified clauses in the indexed corpus meet the evidence threshold.",
+            citations=[],
+            verified=True,
+        )
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    hits: list[CitationHit] = []
+    for overlap, bm25_score, row in scored[:safe_top_k]:
         snippet = str(row["text"])
         if len(snippet) > 260:
             snippet = snippet[:257].rstrip() + "..."
@@ -101,24 +125,13 @@ def build_grounded_response(
                 doc_id=str(row["doc_id"]),
                 title=str(row["title"]),
                 section_ref=str(row["section_ref"]),
-                bm25_score=round(abs(float(row["raw_bm25"])), 4),
+                bm25_score=bm25_score,
                 token_overlap=overlap,
                 snippet=snippet,
                 chunk_hash=str(row["chunk_hash"]),
             )
         )
 
-    if not hits:
-        return GroundedAnswer(
-            query=query,
-            status="INSUFFICIENT_EVIDENCE",
-            answer_summary="No verified clauses in the indexed corpus meet the evidence threshold.",
-            citations=[],
-            verified=True,
-        )
-
-    hits.sort(key=lambda h: (h.token_overlap, h.bm25_score), reverse=True)
-    hits = hits[:safe_top_k]
     verified = store.verify_citation_ids([h.chunk_id for h in hits])
     top_hit = hits[0]
     summary = (

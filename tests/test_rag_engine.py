@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -166,7 +167,7 @@ def test_cli_json_output_and_wal_mode(tmp_path: Path, capsys: pytest.CaptureFixt
     assert payload["result"]["status"] == "GROUNDED"
     assert payload["result"]["citations"][0]["doc_id"] == "POL-ESCROW-SLA"
 
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute("PRAGMA journal_mode;").fetchone()[0].lower() == "wal"
 
 

@@ -26,34 +26,37 @@ def _split_long_text(text: str, max_chars: int) -> list[str]:
     if isinstance(max_chars, bool) or max_chars < 1:
         raise ValueError("max_chars must be >= 1")
     cleaned = " ".join(text.split())
-    if len(cleaned) <= max_chars:
+    n = len(cleaned)
+    if n <= max_chars:
         return [cleaned]
 
-    sentences = re.split(r"(?<=[.!?])\s+", cleaned)
     parts: list[str] = []
-    buf: list[str] = []
-    buf_len = 0
-
-    for sent in sentences:
-        if len(sent) > max_chars:
-            if buf:
-                parts.append(" ".join(buf))
-                buf, buf_len = [], 0
-            for start in range(0, len(sent), max_chars):
-                parts.append(sent[start : start + max_chars].strip())
-            continue
-
-        if buf and buf_len + len(sent) + 1 > max_chars:
-            parts.append(" ".join(buf))
-            buf = [sent]
-            buf_len = len(sent)
+    pos = 0
+    while pos < n:
+        end = pos + max_chars
+        if end >= n:
+            parts.append(cleaned[pos:])
+            break
+        cut = -1
+        for sep in (". ", "! ", "? "):
+            idx = cleaned.rfind(sep, pos, end + 1)
+            if idx != -1 and idx + 1 > cut:
+                cut = idx + 1
+        if cut > pos:
+            parts.append(cleaned[pos:cut])
+            pos = cut + 1
         else:
-            buf.append(sent)
-            buf_len += len(sent) + (1 if buf_len else 0)
-
-    if buf:
-        parts.append(" ".join(buf))
-    return [p for p in parts if p]
+            nxt = n
+            for sep in (". ", "! ", "? "):
+                idx = cleaned.find(sep, pos)
+                if idx != -1 and idx + 1 < nxt:
+                    nxt = idx + 1
+            for start in range(pos, nxt, max_chars):
+                chunk = cleaned[start : min(start + max_chars, nxt)].strip()
+                if chunk:
+                    parts.append(chunk)
+            pos = nxt + 1
+    return parts
 
 
 def split_into_section_chunks(doc: DocumentInput, max_chars: int = 600) -> list[DocumentChunk]:
@@ -64,44 +67,53 @@ def split_into_section_chunks(doc: DocumentInput, max_chars: int = 600) -> list[
     """
     if isinstance(max_chars, bool) or max_chars < 50:
         raise ValueError("max_chars must be >= 50")
-    sections: list[tuple[str, list[str]]] = []
+
+    chunks: list[DocumentChunk] = []
+    seq = 0
+    doc_id = doc.doc_id
+    title = doc.title
+    language = doc.language
     current_ref = "General"
     current_lines: list[str] = []
 
-    for raw_line in unicodedata.normalize("NFC", doc.content).splitlines():
+    def _flush() -> None:
+        nonlocal seq
+        body = " ".join(current_lines)
+        current_lines.clear()
+        for part_idx, segment in enumerate(_split_long_text(body, max_chars=max_chars), start=1):
+            seq += 1
+            ref_label = current_ref if part_idx == 1 else f"{current_ref} (part {part_idx})"
+            chunks.append(
+                DocumentChunk(
+                    chunk_id=f"{doc_id}::c{seq:03d}",
+                    doc_id=doc_id,
+                    title=title,
+                    section_ref=ref_label,
+                    language=language,
+                    text=segment,
+                    char_count=len(segment),
+                    chunk_hash=compute_chunk_hash(doc_id, ref_label, segment),
+                )
+            )
+
+    content = (
+        doc.content
+        if unicodedata.is_normalized("NFC", doc.content)
+        else unicodedata.normalize("NFC", doc.content)
+    )
+    for raw_line in content.splitlines():
         line = raw_line.strip()
         if not line:
             continue
         if _HEADING_RE.match(line):
             if current_lines:
-                sections.append((current_ref, current_lines))
-                current_lines = []
-            current_ref = line.lstrip("#").strip().rstrip(":")
-            current_lines.append(line.lstrip("#").strip())
+                _flush()
+            cleaned_heading = line.lstrip("#").strip()
+            current_ref = cleaned_heading.rstrip(":")
+            current_lines.append(cleaned_heading)
         else:
             current_lines.append(line)
 
     if current_lines:
-        sections.append((current_ref, current_lines))
-
-    chunks: list[DocumentChunk] = []
-    seq = 0
-    for section_ref, lines in sections:
-        body = " ".join(lines).strip()
-        for part_idx, segment in enumerate(_split_long_text(body, max_chars=max_chars), start=1):
-            seq += 1
-            ref_label = section_ref if part_idx == 1 else f"{section_ref} (part {part_idx})"
-            chunk_id = f"{doc.doc_id}::c{seq:03d}"
-            chunks.append(
-                DocumentChunk(
-                    chunk_id=chunk_id,
-                    doc_id=doc.doc_id,
-                    title=doc.title,
-                    section_ref=ref_label,
-                    language=doc.language,
-                    text=segment,
-                    char_count=len(segment),
-                    chunk_hash=compute_chunk_hash(doc.doc_id, ref_label, segment),
-                )
-            )
+        _flush()
     return chunks
